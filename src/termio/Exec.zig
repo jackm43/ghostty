@@ -1299,6 +1299,14 @@ const Subprocess = struct {
 /// frame. This means that small outputs that are more typical continue
 /// to be interactive.
 ///
+/// Interactive batches also skip the pipeline when they can. If the
+/// parse stage is idle and a batch is below the saturation threshold,
+/// the gather stage parses it itself rather than waking the io-reader
+/// thread. A keystroke echo then costs one thread wakeup instead of
+/// two, and the handoff (condition signal, scheduler wakeup of the
+/// parse thread) is no longer on the latency path. Bulk output is
+/// still handed off so draining keeps overlapping with parsing.
+///
 /// We use basic poll/read syscalls here because we are only
 /// monitoring two fds and this is still much faster and lower
 /// overhead than any async mechanism.
@@ -1462,7 +1470,7 @@ pub const ReadThread = struct {
         const gather_thread = std.Thread.spawn(
             .{},
             gatherMainPosix,
-            .{ fd, quit, &pipeline },
+            .{ fd, io, quit, &pipeline },
         ) catch |err| {
             // If we can't spawn a thread the process is already
             // doomed (every surface spawns several), so don't try
@@ -1522,12 +1530,26 @@ pub const ReadThread = struct {
     /// The gather stage. This drains the pty into rotating buffers,
     /// bridging the kernel queue's refill gaps for saturated streams,
     /// and publishes each batch to the parse stage. This thread owns
-    /// all fd monitoring, including the quit fd.
-    fn gatherMainPosix(fd: posix.fd_t, quit: posix.fd_t, pipeline: *Pipeline) void {
+    /// all fd monitoring, including the quit fd. Interactive batches
+    /// may also be parsed here directly, see parseInline.
+    fn gatherMainPosix(
+        fd: posix.fd_t,
+        io: *termio.Termio,
+        quit: posix.fd_t,
+        pipeline: *Pipeline,
+    ) void {
         if (builtin.target.os.tag.isDarwin()) {
             internal_os.macos.pthread_setname_np(&"io-gather".*);
             setQosClass();
         }
+
+        // We may parse interactive batches on this thread, so setup
+        // our crash metadata the same as the parse stage.
+        crash.sentry.thread_state = .{
+            .type = .io,
+            .surface = io.surface_mailbox.surface,
+        };
+        defer crash.sentry.thread_state = null;
 
         // However we exit, tell the parse stage the stream is over so
         // it drains the ring and joins us.
@@ -1694,8 +1716,15 @@ pub const ReadThread = struct {
             }
 
             // Publish the batch (if any) to the parse stage and rotate
-            // to the next buffer.
-            if (total > 0) {
+            // to the next buffer. Interactive batches are parsed right
+            // here when the parse stage is idle, in which case the
+            // buffer is never published and we reuse it next loop.
+            if (total > 0) publish: {
+                if (!fatal and
+                    total < bridge_threshold and
+                    parseInline(io, pipeline, buf[0..total]))
+                    break :publish;
+
                 pipeline.mutex.lockUncancelable(global.io());
                 pipeline.lens[pipeline.head] = total;
                 pipeline.head = (pipeline.head + 1) % buffer_count;
@@ -1730,6 +1759,41 @@ pub const ReadThread = struct {
                 return;
             }
         }
+    }
+
+    /// Parses an interactive batch on the gather thread if the parse
+    /// stage is idle, returning true if it did. Returns false (and
+    /// does nothing) if the parse stage has batches in flight, in which
+    /// case the caller must publish the batch so output stays ordered.
+    ///
+    /// The parse stage only decrements count after processOutput
+    /// returns, and only the gather stage publishes, so observing a
+    /// count of zero means every earlier batch is fully parsed and
+    /// none can be published while we parse this one. Ordering is
+    /// preserved without holding the pipeline mutex during the parse.
+    ///
+    /// This is the adaptive part of the pipeline: handing a batch off
+    /// only pays when parsing it overlaps with draining more of the
+    /// kernel queue. A batch below the saturation threshold means the
+    /// writer has nothing more queued (a keystroke echo, a prompt, a
+    /// small TUI update), so there is nothing to overlap with and the
+    /// handoff is pure latency.
+    fn parseInline(
+        io: *termio.Termio,
+        pipeline: *Pipeline,
+        batch: []const u8,
+    ) bool {
+        {
+            pipeline.mutex.lockUncancelable(global.io());
+            defer pipeline.mutex.unlock(global.io());
+            if (pipeline.count > 0) return false;
+        }
+
+        // We don't call yieldToDemand afterwards like the parse stage
+        // does: we only get here for a stream that isn't saturated, so
+        // we aren't a hot lock loop that could starve the renderer.
+        io.processOutput(batch);
+        return true;
     }
 
     /// Clears the bridging flag armed before a bridge poll, closing
